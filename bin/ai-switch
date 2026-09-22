@@ -747,41 +747,6 @@ with open('$CLAUDE_SETTINGS', 'w') as f:
 }
 
 
-# ============================================================================
-# AGY 重新登录新账号
-# ============================================================================
-agy_new_login() {
-    echo -e "${CYAN}准备登录新的 Google 账号到 AGY...${RESET}"
-    echo ""
-
-    if gum confirm "是否先保存当前账号为 Profile?"; then
-        save_agy_profile
-        echo ""
-    fi
-
-    echo -e "${YELLOW}将清除当前 OAuth 凭据并触发重新登录${RESET}"
-    echo -e "${DIM}提示: 登录后请再次运行 ai-switch 保存新账号${RESET}"
-    echo ""
-
-    if gum confirm "确认清除当前凭据?"; then
-        # 备份
-        local backup_ts
-        backup_ts=$(date +%Y%m%d_%H%M%S)
-        mkdir -p "$BACKUP_DIR/agy-prelogin-$backup_ts"
-        
-        local current_keychain
-        current_keychain=$(security find-generic-password -s "gemini" -a "antigravity" -w 2>/dev/null || echo "")
-        if [[ -n "$current_keychain" ]]; then
-            echo "$current_keychain" > "$BACKUP_DIR/agy-prelogin-$backup_ts/keychain_token_backup.txt"
-        fi
-
-        # 清除凭据
-        security delete-generic-password -s "gemini" -a "antigravity" >/dev/null 2>&1 || true
-
-        echo -e "${GREEN}✓ 凭据已清除，备份在 $BACKUP_DIR/agy-prelogin-$backup_ts/${RESET}"
-        echo -e "${BOLD}请运行 'agy' 触发重新登录${RESET}"
-    fi
-}
 
 # ============================================================================
 # 主菜单
@@ -792,7 +757,7 @@ main_menu() {
         show_status
 
         local choice
-        choice=$(gum choose --header "请选择操作:" \
+        choice=$(gum choose --height 15 --header "请选择操作:" \
             "🔀 切换 AGY 账号" \
             "🔀 切换 Codex 配置" \
             "💬 跨 Provider 恢复 Codex 会话" \
@@ -801,7 +766,6 @@ main_menu() {
             "💾 保存当前 AGY 配置为 Profile" \
             "💾 保存当前 Codex 配置为 Profile" \
             "💾 保存当前 Claude Code 配置为 Profile" \
-            "🆕 AGY 登录新账号" \
             "━━━━━━━━━━━━━━━━━━" \
             "📋 管理 Profiles" \
             "❌ 退出" || echo "exit")
@@ -829,9 +793,6 @@ main_menu() {
                 ;;
             "💾 保存当前 Claude Code 配置为 Profile")
                 save_claude_profile
-                ;;
-            "🆕 AGY 登录新账号")
-                agy_new_login
                 ;;
             "📋 管理 Profiles")
                 manage_profiles
@@ -869,7 +830,6 @@ case "${1:-}" in
         case "${2:-}" in
             save)   save_agy_profile ;;
             switch) switch_agy_profile ;;
-            login)  agy_new_login ;;
             *)      switch_agy_profile ;;
         esac
         ;;
@@ -912,7 +872,6 @@ case "${1:-}" in
         echo "  codex resume --list     # 列出全部项目的未归档 CLI/IDE 会话"
         echo "  codex resume <ID>       # 用当前配置恢复指定会话"
         echo "  codex resume <ID> --dry-run  # 预览恢复命令"
-        echo "  agy login               # 登录新 AGY 账号"
         echo ""
         ;;
     *)
