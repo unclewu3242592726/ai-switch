@@ -527,121 +527,70 @@ print(url if url else 'official')
 }
 
 # ============================================================================
-# 管理 Profiles（删除）
+# 查看 Profiles（含删除）
 # ============================================================================
 manage_profiles() {
-    local action
-    action=$(gum choose --header "管理 Profiles:" \
-        "🔍 查看所有 Profiles" \
-        "🗑️  删除 AGY Profile" \
-        "🗑️  删除 Codex Profile" \
-        "🗑️  删除 Claude Code Profile" \
-        "🔙 返回")
+    echo ""
+    echo -e "${MAGENTA}${BOLD}── AGY Profiles ──${RESET}"
+    local agy_list=()
+    while IFS='|' read -r name email; do
+        [[ -z "$name" ]] && continue
+        echo -e "  • ${name}  →  ${email}"
+        agy_list+=("AGY: $name ($email)")
+    done < <(list_agy_profiles)
+    [[ ${#agy_list[@]} -eq 0 ]] && echo -e "  ${DIM}(空)${RESET}"
 
-    case "$action" in
-        "🔍 查看所有 Profiles")
-            echo ""
-            echo -e "${MAGENTA}${BOLD}── AGY Profiles ──${RESET}"
-            while IFS='|' read -r name email; do
-                [[ -z "$name" ]] && continue
-                echo -e "  • ${name}  →  ${email}"
-            done < <(list_agy_profiles)
-            [[ $(list_agy_profiles | wc -l) -eq 0 ]] && echo -e "  ${DIM}(空)${RESET}"
+    echo ""
+    echo -e "${BLUE}${BOLD}── Codex Profiles ──${RESET}"
+    local codex_list=()
+    while IFS='|' read -r name desc; do
+        [[ -z "$name" ]] && continue
+        echo -e "  • ${name}  →  ${desc}"
+        codex_list+=("Codex: $name ($desc)")
+    done < <(list_codex_profiles)
+    [[ ${#codex_list[@]} -eq 0 ]] && echo -e "  ${DIM}(空)${RESET}"
 
-            echo ""
-            echo -e "${BLUE}${BOLD}── Codex Profiles ──${RESET}"
-            while IFS='|' read -r name desc; do
-                [[ -z "$name" ]] && continue
-                echo -e "  • ${name}  →  ${desc}"
-            done < <(list_codex_profiles)
-            [[ $(list_codex_profiles | wc -l) -eq 0 ]] && echo -e "  ${DIM}(空)${RESET}"
-            
-            echo ""
-            echo -e "${GREEN}${BOLD}── Claude Code Profiles ──${RESET}"
-            local claude_count=0
-            if [[ -d "$CONFIG_DIR/claude-profiles" ]]; then
-                for f in "$CONFIG_DIR/claude-profiles"/*.json; do
-                    [[ -f "$f" ]] || continue
-                    local name
-                    name=$(basename "$f" .json)
-                    local desc
-                    desc=$(python3 -c "import json; print(json.load(open('$f')).get('description', ''))" 2>/dev/null)
-                    echo -e "  • ${name}  →  ${desc}"
-                    claude_count=$((claude_count+1))
-                done
-            fi
-            [[ $claude_count -eq 0 ]] && echo -e "  ${DIM}(空)${RESET}"
-            echo ""
-            ;;
-        "🗑️  删除 AGY Profile")
-            local profiles=()
-            while IFS='|' read -r name email; do
-                [[ -z "$name" ]] && continue
-                profiles+=("$name ($email)")
-            done < <(list_agy_profiles)
-            if [[ ${#profiles[@]} -eq 0 ]]; then
-                echo -e "${YELLOW}没有 AGY Profile 可删除${RESET}"
-                return
-            fi
-            local to_delete
-            to_delete=$(printf '%s\n' "${profiles[@]}" | gum choose --header "选择要删除的:")
-            if [[ -n "$to_delete" ]]; then
-                local del_name
-                del_name=$(echo "$to_delete" | sed 's/ (.*//')
-                if gum confirm "确认删除 AGY Profile '$del_name'?"; then
-                    rm -f "$CONFIG_DIR/agy-profiles/${del_name}.json"
-                    echo -e "${GREEN}✓ 已删除${RESET}"
-                fi
-            fi
-            ;;
-        "🗑️  删除 Codex Profile")
-            local profiles=()
-            while IFS='|' read -r name desc; do
-                [[ -z "$name" ]] && continue
-                profiles+=("$name ($desc)")
-            done < <(list_codex_profiles)
-            if [[ ${#profiles[@]} -eq 0 ]]; then
-                echo -e "${YELLOW}没有 Codex Profile 可删除${RESET}"
-                return
-            fi
-            local to_delete
-            to_delete=$(printf '%s\n' "${profiles[@]}" | gum choose --header "选择要删除的:")
-            if [[ -n "$to_delete" ]]; then
-                local del_name
-                del_name=$(echo "$to_delete" | sed 's/ (.*//')
-                if gum confirm "确认删除 Codex Profile '$del_name'?"; then
-                    rm -rf "$CONFIG_DIR/codex-profiles/${del_name}"
-                    echo -e "${GREEN}✓ 已删除${RESET}"
-                fi
-            fi
-            ;;
-        "🗑️  删除 Claude Code Profile")
-            local profiles=()
-            if [[ -d "$CONFIG_DIR/claude-profiles" ]]; then
-                for f in "$CONFIG_DIR/claude-profiles"/*.json; do
-                    [[ -f "$f" ]] || continue
-                    local name
-                    name=$(basename "$f" .json)
-                    profiles+=("$name")
-                done
-            fi
-            if [[ ${#profiles[@]} -eq 0 ]]; then
-                echo -e "${YELLOW}没有 Claude Code Profile 可删除${RESET}"
-                return
-            fi
-            local to_delete
-            to_delete=$(printf '%s\n' "${profiles[@]}" | gum choose --header "选择要删除的:")
-            if [[ -n "$to_delete" ]]; then
-                if gum confirm "确认删除 Claude Code Profile '$to_delete'?"; then
-                    rm -f "$CONFIG_DIR/claude-profiles/${to_delete}.json"
-                    echo -e "${GREEN}✓ 已删除${RESET}"
-                fi
-            fi
-            ;;
-        *)
-            return
-            ;;
-    esac
+    echo ""
+    echo -e "${GREEN}${BOLD}── Claude Code Profiles ──${RESET}"
+    local claude_list=()
+    if [[ -d "$CONFIG_DIR/claude-profiles" ]]; then
+        for f in "$CONFIG_DIR/claude-profiles"/*.json; do
+            [[ -f "$f" ]] || continue
+            local name
+            name=$(basename "$f" .json)
+            local desc
+            desc=$(python3 -c "import json; print(json.load(open('$f')).get('description', ''))" 2>/dev/null)
+            echo -e "  • ${name}  →  ${desc}"
+            claude_list+=("Claude: $name ($desc)")
+        done
+    fi
+    [[ ${#claude_list[@]} -eq 0 ]] && echo -e "  ${DIM}(空)${RESET}"
+    echo ""
+
+    # 合并所有 profile 供删除
+    local all_profiles=("${agy_list[@]}" "${codex_list[@]}" "${claude_list[@]}")
+    if [[ ${#all_profiles[@]} -eq 0 ]]; then
+        return
+    fi
+
+    if gum confirm "是否删除某个 Profile?"; then
+        local to_delete
+        to_delete=$(printf '%s\n' "${all_profiles[@]}" | gum choose --header "选择要删除的 Profile:")
+        [[ -z "$to_delete" ]] && return
+
+        local type del_name
+        type=$(echo "$to_delete" | cut -d: -f1)
+        del_name=$(echo "$to_delete" | sed 's/^[^:]*: //;s/ (.*//')
+
+        if gum confirm "确认删除 ${type} Profile '${del_name}'?"; then
+            case "$type" in
+                AGY)    rm -f "$CONFIG_DIR/agy-profiles/${del_name}.json" ;;
+                Codex)  rm -rf "$CONFIG_DIR/codex-profiles/${del_name}" ;;
+                Claude) rm -f "$CONFIG_DIR/claude-profiles/${del_name}.json" ;;
+            esac
+            echo -e "${GREEN}✓ 已删除 ${type} Profile '${del_name}'${RESET}"
+        fi
+    fi
 }
 
 
@@ -749,6 +698,18 @@ with open('$CLAUDE_SETTINGS', 'w') as f:
 
 
 # ============================================================================
+# 选择工具 (二级菜单)
+# ============================================================================
+choose_tool() {
+    local header="$1"
+    gum choose --header "$header" \
+        "🟣 AGY (Gemini)" \
+        "🔵 Codex" \
+        "🟢 Claude Code" \
+        "🔙 返回"
+}
+
+# ============================================================================
 # 主菜单
 # ============================================================================
 main_menu() {
@@ -757,48 +718,43 @@ main_menu() {
         show_status
 
         local choice
-        choice=$(gum choose --height 15 --header "请选择操作:" \
-            "🔀 切换 AGY 账号" \
-            "🔀 切换 Codex 配置" \
-            "💬 跨 Provider 恢复 Codex 会话" \
-            "🔀 切换 Claude Code 配置" \
-            "━━━━━━━━━━━━━━━━━━" \
-            "💾 保存当前 AGY 配置为 Profile" \
-            "💾 保存当前 Codex 配置为 Profile" \
-            "💾 保存当前 Claude Code 配置为 Profile" \
-            "━━━━━━━━━━━━━━━━━━" \
-            "📋 管理 Profiles" \
+        choice=$(gum choose --height 10 --header "请选择操作:" \
+            "🔀 切换配置" \
+            "💾 保存当前配置" \
+            "📋 查看 Profiles" \
+            "💬 恢复 Codex 会话" \
             "❌ 退出" || echo "exit")
 
         echo ""
 
         case "$choice" in
-            "🔀 切换 AGY 账号")
-                switch_agy_profile
+            "🔀 切换配置")
+                local tool
+                tool=$(choose_tool "切换哪个工具的配置?")
+                case "$tool" in
+                    "🟣 AGY (Gemini)")  switch_agy_profile ;;
+                    "🔵 Codex")         switch_codex_profile ;;
+                    "🟢 Claude Code")   switch_claude_profile ;;
+                    *)                  ;;
+                esac
                 ;;
-            "🔀 切换 Codex 配置")
-                switch_codex_profile
+            "💾 保存当前配置")
+                local tool
+                tool=$(choose_tool "保存哪个工具的配置?")
+                case "$tool" in
+                    "🟣 AGY (Gemini)")  save_agy_profile ;;
+                    "🔵 Codex")         save_codex_profile ;;
+                    "🟢 Claude Code")   save_claude_profile ;;
+                    *)                  ;;
+                esac
                 ;;
-            "💬 跨 Provider 恢复 Codex 会话")
-                resume_codex_session || echo -e "${YELLOW}恢复已取消或未完成${RESET}"
-                ;;
-            "🔀 切换 Claude Code 配置")
-                switch_claude_profile
-                ;;
-            "💾 保存当前 AGY 配置为 Profile")
-                save_agy_profile
-                ;;
-            "💾 保存当前 Codex 配置为 Profile")
-                save_codex_profile
-                ;;
-            "💾 保存当前 Claude Code 配置为 Profile")
-                save_claude_profile
-                ;;
-            "📋 管理 Profiles")
+            "📋 查看 Profiles")
                 manage_profiles
                 ;;
-            "❌ 退出"|"exit"|"━━━━━━━━━━━━━━━━━━")
-                [[ "$choice" == "━━━━━━━━━━━━━━━━━━" ]] && continue
+            "💬 恢复 Codex 会话")
+                resume_codex_session || echo -e "${YELLOW}恢复已取消或未完成${RESET}"
+                ;;
+            "❌ 退出"|"exit")
                 echo -e "${DIM}Bye! 👋${RESET}"
                 exit 0
                 ;;
