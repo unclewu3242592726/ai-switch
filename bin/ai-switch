@@ -644,100 +644,6 @@ manage_profiles() {
     esac
 }
 
-# ============================================================================
-# 快速切换 Codex 中转 API 开关
-# ============================================================================
-toggle_codex_proxy() {
-    if [[ ! -f "$CODEX_CONFIG" ]]; then
-        echo -e "${RED}Codex 配置文件不存在${RESET}"
-        return
-    fi
-
-    # 检查当前 model_provider
-    local current_provider
-    current_provider=$(grep '^model_provider' "$CODEX_CONFIG" 2>/dev/null | head -1 | sed 's/model_provider = //;s/"//g' || echo "")
-
-    if [[ -n "$current_provider" && "$current_provider" != "openai" ]]; then
-        local provider_name
-        provider_name=$(grep -A3 "\[model_providers\.$current_provider\]" "$CODEX_CONFIG" 2>/dev/null | grep 'name' | head -1 | sed 's/name = //;s/"//g' || echo "$current_provider")
-        echo -e "${DIM}当前: ${GREEN}中转已启用${RESET} → $provider_name"
-    else
-        echo -e "${DIM}当前: ${YELLOW}使用官方 OpenAI${RESET}"
-    fi
-
-    echo ""
-    local action
-    action=$(gum choose --header "Codex 中转 API 快速开关:" \
-        "🔀 切换到中转 (启用 model_provider)" \
-        "🔀 切换到官方 (禁用 model_provider)" \
-        "📝 编辑配置文件" \
-        "🔙 返回")
-
-    case "$action" in
-        "🔀 切换到中转 (启用 model_provider)")
-            # 列出已配置的 providers
-            local providers=()
-            while IFS= read -r line; do
-                local p_id
-                p_id=$(echo "$line" | sed 's/\[model_providers\.//;s/\]//')
-                local p_name
-                p_name=$(grep -A3 "$line" "$CODEX_CONFIG" | grep 'name' | head -1 | sed 's/name = //;s/"//g' || echo "$p_id")
-                providers+=("$p_id → $p_name")
-            done < <(grep '^\[model_providers\.' "$CODEX_CONFIG" 2>/dev/null)
-
-            if [[ ${#providers[@]} -eq 0 ]]; then
-                echo -e "${YELLOW}没有已配置的自定义 provider${RESET}"
-                echo -e "${DIM}请先在 ~/.codex/config.toml 中添加 [model_providers.xxx] 配置${RESET}"
-                echo ""
-                echo -e "${DIM}示例:${RESET}"
-                echo '  [model_providers.my-proxy]'
-                echo '  name = "My Proxy"'
-                echo '  base_url = "https://your-proxy.com/v1"'
-                echo '  env_key = "MY_PROXY_API_KEY"'
-                echo '  wire_api = "responses"'
-                return
-            fi
-
-            local choice
-            choice=$(printf '%s\n' "${providers[@]}" | gum choose --header "选择 Provider:")
-
-            if [[ -z "$choice" ]]; then
-                return
-            fi
-
-            local selected_id
-            selected_id=$(echo "$choice" | sed 's/ →.*//')
-
-            cp "$CODEX_CONFIG" "$CODEX_CONFIG.bak"
-
-            # 更新或添加 model_provider
-            if grep -q '^model_provider' "$CODEX_CONFIG"; then
-                sed -i '' "s/^model_provider = .*/model_provider = \"$selected_id\"/" "$CODEX_CONFIG"
-            else
-                sed -i '' "s/^model = .*/&\nmodel_provider = \"$selected_id\"/" "$CODEX_CONFIG"
-            fi
-
-            echo -e "${GREEN}✓ 已切换到中转: ${BOLD}$choice${RESET}"
-            echo -e "${YELLOW}请重启 Codex 生效${RESET}"
-            ;;
-        "🔀 切换到官方 (禁用 model_provider)")
-            cp "$CODEX_CONFIG" "$CODEX_CONFIG.bak"
-
-            # 注释掉 model_provider 行
-            sed -i '' 's/^model_provider = .*$/# &/' "$CODEX_CONFIG"
-
-            echo -e "${GREEN}✓ 已切换到官方 OpenAI${RESET}"
-            echo -e "${YELLOW}请重启 Codex 生效${RESET}"
-            ;;
-        "📝 编辑配置文件")
-            echo -e "${DIM}打开配置文件编辑...${RESET}"
-            ${EDITOR:-vim} "$CODEX_CONFIG"
-            ;;
-        *)
-            return
-            ;;
-    esac
-}
 
 # ============================================================================
 # Claude Code: 保存当前配置
@@ -840,91 +746,6 @@ with open('$CLAUDE_SETTINGS', 'w') as f:
     echo -e "${YELLOW}请重启 claude 以使新配置生效${RESET}"
 }
 
-# ============================================================================
-# Claude Code: 中转快速开关
-# ============================================================================
-toggle_claude_proxy() {
-    if [[ ! -f "$CLAUDE_SETTINGS" ]]; then
-        echo -e "${RED}Claude Code settings.json 不存在${RESET}"
-        return
-    fi
-
-    local current_url
-    current_url=$(python3 -c "
-import json
-with open('$CLAUDE_SETTINGS') as f:
-    data = json.load(f)
-url = data.get('env', {}).get('ANTHROPIC_BASE_URL', '')
-print(url if url else '(官方)')
-" 2>/dev/null)
-
-    if [[ "$current_url" == "(官方)" ]]; then
-        echo -e "${DIM}当前: ${YELLOW}官方 Anthropic${RESET}"
-    else
-        echo -e "${DIM}当前: ${GREEN}中转${RESET} → $current_url"
-    fi
-
-    echo ""
-    local action
-    action=$(gum choose --header "Claude Code 中转开关:" \
-        "🔀 设置中转 (Token + Base URL)" \
-        "🔀 切回官方 (清除 env)" \
-        "📝 编辑 settings.json" \
-        "🔙 返回")
-
-    case "$action" in
-        "🔀 设置中转 (Token + Base URL)")
-            local token
-            token=$(gum input --placeholder "ANTHROPIC_AUTH_TOKEN" --prompt "Token> " --password)
-            local base_url
-            base_url=$(gum input --placeholder "Base URL (如 https://your-proxy.example.com)" --prompt "URL> ")
-
-            [[ -z "$token" || -z "$base_url" ]] && { echo -e "${RED}取消${RESET}"; return; }
-
-            cp "$CLAUDE_SETTINGS" "$CLAUDE_SETTINGS.bak"
-
-            python3 -c "
-import json
-with open('$CLAUDE_SETTINGS') as f:
-    data = json.load(f)
-if 'env' not in data:
-    data['env'] = {}
-data['env']['ANTHROPIC_AUTH_TOKEN'] = '$token'
-data['env']['ANTHROPIC_BASE_URL'] = '$base_url'
-with open('$CLAUDE_SETTINGS', 'w') as f:
-    json.dump(data, f, indent=2)
-    f.write('\n')
-"
-            echo -e "${GREEN}✓ Claude Code 已切换到中转: ${BOLD}$base_url${RESET}"
-            echo -e "${YELLOW}请重启 claude 生效${RESET}"
-            ;;
-        "🔀 切回官方 (清除 env)")
-            cp "$CLAUDE_SETTINGS" "$CLAUDE_SETTINGS.bak"
-
-            python3 -c "
-import json
-with open('$CLAUDE_SETTINGS') as f:
-    data = json.load(f)
-if 'env' in data:
-    data['env'].pop('ANTHROPIC_AUTH_TOKEN', None)
-    data['env'].pop('ANTHROPIC_BASE_URL', None)
-    if not data['env']:
-        del data['env']
-with open('$CLAUDE_SETTINGS', 'w') as f:
-    json.dump(data, f, indent=2)
-    f.write('\n')
-"
-            echo -e "${GREEN}✓ Claude Code 已切回官方 Anthropic${RESET}"
-            echo -e "${YELLOW}请重启 claude 生效${RESET}"
-            ;;
-        "📝 编辑 settings.json")
-            ${EDITOR:-vim} "$CLAUDE_SETTINGS"
-            ;;
-        *)
-            return
-            ;;
-    esac
-}
 
 # ============================================================================
 # AGY 重新登录新账号
@@ -976,8 +797,6 @@ main_menu() {
             "🔀 切换 Codex 配置" \
             "💬 跨 Provider 恢复 Codex 会话" \
             "🔀 切换 Claude Code 配置" \
-            "🔌 Codex 中转 API 快速开关" \
-            "🔌 Claude Code 中转快速开关" \
             "━━━━━━━━━━━━━━━━━━" \
             "💾 保存当前 AGY 配置为 Profile" \
             "💾 保存当前 Codex 配置为 Profile" \
@@ -1001,12 +820,6 @@ main_menu() {
                 ;;
             "🔀 切换 Claude Code 配置")
                 switch_claude_profile
-                ;;
-            "🔌 Codex 中转 API 快速开关")
-                toggle_codex_proxy
-                ;;
-            "🔌 Claude Code 中转快速开关")
-                toggle_claude_proxy
                 ;;
             "💾 保存当前 AGY 配置为 Profile")
                 save_agy_profile
@@ -1070,7 +883,6 @@ case "${1:-}" in
         case "${2:-}" in
             save)   save_codex_profile ;;
             switch) switch_codex_profile ;;
-            proxy)  toggle_codex_proxy ;;
             *)      switch_codex_profile ;;
         esac
         ;;
@@ -1080,7 +892,6 @@ case "${1:-}" in
         case "${2:-}" in
             save)   save_claude_profile ;;
             switch) switch_claude_profile ;;
-            proxy)  toggle_claude_proxy ;;
             *)      switch_claude_profile ;;
         esac
         ;;
@@ -1097,7 +908,6 @@ case "${1:-}" in
         echo ""
         echo "子命令 (agy, codex, claude):"
         echo "  <cmd> save              # 保存当前配置为 Profile"
-        echo "  <cmd> proxy             # 中转 API 快速开关 (Codex/Claude)"
         echo "  codex resume            # 跨 Provider 搜索并用当前配置恢复会话"
         echo "  codex resume --list     # 列出全部项目的未归档 CLI/IDE 会话"
         echo "  codex resume <ID>       # 用当前配置恢复指定会话"
