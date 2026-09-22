@@ -1,0 +1,1113 @@
+#!/usr/bin/env bash
+#
+# ai-switch - 一键切换 AGY (Gemini) 多账号 & Codex 官方/中转配置
+#
+# 依赖: gum (brew install gum) 用于交互式 TUI
+# 配置: ~/.config/ai-switch/profiles.toml
+#
+set -euo pipefail
+
+AI_SWITCH_VERSION="1.1.0"
+# Resolve symlinks so Homebrew-bin links and custom installation prefixes work.
+AI_SWITCH_SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$AI_SWITCH_SOURCE" ]]; do
+    AI_SWITCH_DIR="$(cd -P "$(dirname "$AI_SWITCH_SOURCE")" && pwd)"
+    AI_SWITCH_SOURCE="$(readlink "$AI_SWITCH_SOURCE")"
+    [[ "$AI_SWITCH_SOURCE" == /* ]] || AI_SWITCH_SOURCE="$AI_SWITCH_DIR/$AI_SWITCH_SOURCE"
+done
+AI_SWITCH_PREFIX="$(cd -P "$(dirname "$AI_SWITCH_SOURCE")/.." && pwd)"
+
+# ============================================================================
+# 颜色与样式
+# ============================================================================
+BOLD='\033[1m'
+DIM='\033[2m'
+GREEN='\033[32m'
+YELLOW='\033[33m'
+BLUE='\033[34m'
+MAGENTA='\033[35m'
+CYAN='\033[36m'
+RED='\033[31m'
+RESET='\033[0m'
+
+# ============================================================================
+# 路径常量
+# ============================================================================
+CONFIG_DIR="$HOME/.config/ai-switch"
+PROFILES_FILE="$CONFIG_DIR/profiles.toml"
+BACKUP_DIR="$CONFIG_DIR/backups"
+
+# AGY 相关路径
+AGY_OAUTH_CREDS="$HOME/.gemini/oauth_creds.json"
+AGY_OAUTH_TOKEN="$HOME/.gemini/jetski-standalone-oauth-token"
+AGY_ACCOUNTS="$HOME/.gemini/google_accounts.json"
+AGY_SETTINGS="$HOME/.gemini/antigravity-cli/settings.json"
+
+# Codex 相关路径
+CODEX_CONFIG="${CODEX_HOME:-$HOME/.codex}/config.toml"
+CODEX_AUTH="${CODEX_HOME:-$HOME/.codex}/auth.json"
+
+# Claude Code 相关路径
+CLAUDE_SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+
+# ============================================================================
+# 检查依赖
+# ============================================================================
+check_deps() {
+    if ! command -v gum &>/dev/null; then
+        echo -e "${RED}错误: 需要安装 gum (TUI 工具)${RESET}"
+        echo -e "${DIM}运行: brew install gum${RESET}"
+        exit 1
+    fi
+}
+
+# ============================================================================
+# 初始化配置目录
+# ============================================================================
+init_config() {
+    mkdir -p "$CONFIG_DIR"
+    mkdir -p "$BACKUP_DIR"
+    mkdir -p "$CONFIG_DIR/agy-profiles"
+    mkdir -p "$CONFIG_DIR/codex-profiles"
+    mkdir -p "$CONFIG_DIR/claude-profiles"
+}
+
+# ============================================================================
+# 显示 Banner
+# ============================================================================
+show_banner() {
+    echo ""
+    gum style \
+        --border rounded \
+        --border-foreground 212 \
+        --padding "0 2" \
+        --margin "0 0" \
+        --bold \
+        "🔄 AI Account Switcher" \
+        "" \
+        "AGY + Codex + Claude Code 多账号管理"
+    echo ""
+}
+
+# ============================================================================
+# 获取当前 AGY 活跃账号
+# ============================================================================
+get_current_agy_account() {
+    # AGY CLI stores OAuth token in macOS Keychain (service=gemini, account=antigravity)
+    local raw
+    raw=$(security find-generic-password -s "gemini" -a "antigravity" -w 2>/dev/null)
+    if [[ -z "$raw" ]]; then
+        echo "未配置"
+        return
+    fi
+
+    # Pipe via stdin to avoid bash variable truncation on long tokens
+    echo "$raw" | python3 -c "
+import json, base64, sys
+raw = sys.stdin.read().strip()
+# Strip 'go-keyring-base64:' prefix if present
+if raw.startswith('go-keyring-base64:'):
+    raw = raw[len('go-keyring-base64:'):]
+try:
+    data = json.loads(base64.b64decode(raw + '=='))
+    # id_token is at the top level, not inside 'token'
+    id_token = data.get('id_token', '')
+    if id_token:
+        parts = id_token.split('.')
+        if len(parts) >= 2:
+            payload = parts[1]
+            payload += '=' * (4 - len(payload) % 4)
+            info = json.loads(base64.urlsafe_b64decode(payload))
+            email = info.get('email', '')
+            if email:
+                print(email)
+                sys.exit(0)
+    print('已登录 (无法获取邮箱)')
+except Exception as e:
+    print('已登录 (解析失败)')
+" 2>/dev/null || echo "unknown"
+}
+
+# ============================================================================
+# 获取当前 Codex 模式
+# ============================================================================
+get_current_codex_mode() {
+    if [[ -f "$CODEX_CONFIG" ]]; then
+        # 检查是否配置了自定义 model_provider
+        local provider
+        provider=$(grep '^model_provider' "$CODEX_CONFIG" 2>/dev/null | head -1 | sed 's/model_provider = //;s/"//g' || echo "")
+
+        if [[ -n "$provider" && "$provider" != "openai" ]]; then
+            # 获取 provider 名称
+            local provider_name
+            provider_name=$(grep -A3 "\[model_providers\.$provider\]" "$CODEX_CONFIG" 2>/dev/null | grep 'name' | head -1 | sed 's/name = //;s/"//g' || echo "$provider")
+            echo "中转: $provider_name"
+        else
+            echo "官方 (OpenAI)"
+        fi
+    else
+        echo "未配置"
+    fi
+}
+
+# ============================================================================
+# 列出已保存的 AGY profiles
+# ============================================================================
+list_agy_profiles() {
+    local profiles_dir="$CONFIG_DIR/agy-profiles"
+    if [[ -d "$profiles_dir" ]] && ls "$profiles_dir"/*.json &>/dev/null 2>&1; then
+        for f in "$profiles_dir"/*.json; do
+            local name
+            name=$(basename "$f" .json)
+            local email
+            email=$(python3 -c "
+import json
+with open('$f') as fp:
+    data = json.load(fp)
+print(data.get('email', 'unknown'))
+" 2>/dev/null || echo "unknown")
+            echo "$name|$email"
+        done
+    fi
+}
+
+# ============================================================================
+# 列出已保存的 Codex profiles
+# ============================================================================
+list_codex_profiles() {
+    local profiles_dir="$CONFIG_DIR/codex-profiles"
+    if [[ -d "$profiles_dir" ]] && ls "$profiles_dir"/ &>/dev/null 2>&1; then
+        for d in "$profiles_dir"/*/; do
+            [[ -d "$d" ]] || continue
+            local name
+            name=$(basename "$d")
+            local desc_file="$d/description.txt"
+            local desc="无描述"
+            [[ -f "$desc_file" ]] && desc=$(cat "$desc_file")
+            echo "$name|$desc"
+        done
+    fi
+}
+
+# ============================================================================
+# 保存当前 AGY 配置为 profile
+# ============================================================================
+save_agy_profile() {
+    local current_email
+    current_email=$(get_current_agy_account)
+
+    if [[ "$current_email" == "未配置" ]]; then
+        echo -e "${RED}AGY 尚未登录，请先运行 agy 登录${RESET}"
+        return
+    fi
+
+    echo -e "${CYAN}当前 AGY 账号: ${BOLD}$current_email${RESET}"
+    echo ""
+
+    local profile_name
+    profile_name=$(gum input --placeholder "输入 profile 名称 (如: main, work, backup)" --prompt "Profile 名称> ")
+
+    if [[ -z "$profile_name" ]]; then
+        echo -e "${RED}取消保存${RESET}"
+        return
+    fi
+
+    local profile_dir="$CONFIG_DIR/agy-profiles"
+    local profile_file="$profile_dir/${profile_name}.json"
+
+    # Read keychain token
+    local keychain_token
+    keychain_token=$(security find-generic-password -s "gemini" -a "antigravity" -w 2>/dev/null)
+
+    python3 -c "
+import json, os
+
+profile = {
+    'email': '$current_email',
+    'created': '$(date -Iseconds)',
+    'keychain_token': '''$keychain_token''',
+}
+
+# Save settings.json if present
+settings_path = os.path.expanduser('$AGY_SETTINGS')
+if os.path.exists(settings_path):
+    with open(settings_path) as f:
+        profile['settings'] = json.load(f)
+
+# Save .env if present
+env_path = os.path.expanduser('$HOME/.gemini/.env')
+if os.path.exists(env_path):
+    with open(env_path) as f:
+        profile['dot_env'] = f.read()
+
+with open('$profile_file', 'w') as f:
+    json.dump(profile, f, indent=2)
+"
+
+    echo -e "${GREEN}✓ AGY profile '${profile_name}' 已保存 (${current_email})${RESET}"
+}
+
+# ============================================================================
+# 切换 AGY profile
+# ============================================================================
+switch_agy_profile() {
+    local profiles=()
+    local labels=()
+
+    while IFS='|' read -r name email; do
+        [[ -z "$name" ]] && continue
+        profiles+=("$name")
+        labels+=("$name  →  $email")
+    done < <(list_agy_profiles)
+
+    if [[ ${#profiles[@]} -eq 0 ]]; then
+        echo -e "${YELLOW}⚠ 没有已保存的 AGY profile${RESET}"
+        echo -e "${DIM}请先使用「保存当前配置」功能${RESET}"
+        return
+    fi
+
+    local current
+    current=$(get_current_agy_account)
+    echo -e "${DIM}当前账号: $current${RESET}"
+    echo ""
+
+    local choice
+    choice=$(printf '%s\n' "${labels[@]}" | gum choose --header "选择要切换的 AGY Profile:")
+
+    if [[ -z "$choice" ]]; then
+        return
+    fi
+
+    # 提取 profile name
+    local selected_name
+    selected_name=$(echo "$choice" | sed 's/  →.*//')
+
+    local profile_file="$CONFIG_DIR/agy-profiles/${selected_name}.json"
+
+    if [[ ! -f "$profile_file" ]]; then
+        echo -e "${RED}Profile 文件不存在${RESET}"
+        return
+    fi
+
+    # 先备份当前配置
+    local backup_ts
+    backup_ts=$(date +%Y%m%d_%H%M%S)
+    mkdir -p "$BACKUP_DIR/agy-$backup_ts"
+    
+    local current_keychain
+    current_keychain=$(security find-generic-password -s "gemini" -a "antigravity" -w 2>/dev/null || echo "")
+    if [[ -n "$current_keychain" ]]; then
+        echo "$current_keychain" > "$BACKUP_DIR/agy-$backup_ts/keychain_token_backup.txt"
+    fi
+    [[ -f "$AGY_SETTINGS" ]] && cp "$AGY_SETTINGS" "$BACKUP_DIR/agy-$backup_ts/"
+    [[ -f "$HOME/.gemini/.env" ]] && cp "$HOME/.gemini/.env" "$BACKUP_DIR/agy-$backup_ts/"
+
+    # 恢复 profile
+    python3 -c "
+import json, os, subprocess
+
+with open('$profile_file') as f:
+    profile = json.load(f)
+
+# 恢复 keychain token
+if 'keychain_token' in profile:
+    token = profile['keychain_token']
+    # Delete existing if any
+    subprocess.run(['security', 'delete-generic-password', '-s', 'gemini', '-a', 'antigravity'], capture_output=True)
+    # Add new
+    subprocess.run(['security', 'add-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w', token], check=True)
+
+# 恢复 settings
+if 'settings' in profile:
+    os.makedirs(os.path.dirname('$AGY_SETTINGS'), exist_ok=True)
+    with open('$AGY_SETTINGS', 'w') as f:
+        json.dump(profile['settings'], f, indent=2)
+
+# 恢复 .env
+env_path = os.path.expanduser('$HOME/.gemini/.env')
+if 'dot_env' in profile:
+    with open(env_path, 'w') as f:
+        f.write(profile['dot_env'])
+else:
+    if os.path.exists(env_path):
+        os.remove(env_path)
+"
+
+    local new_email
+    new_email=$(python3 -c "
+import json
+with open('$profile_file') as f:
+    print(json.load(f).get('email', 'unknown'))
+")
+
+    echo -e "${GREEN}✓ AGY 已切换到: ${BOLD}${new_email}${RESET}"
+    echo -e "${DIM}备份保存在: $BACKUP_DIR/agy-$backup_ts/${RESET}"
+    echo -e "${YELLOW}提示: 请重启 agy 以使新账号生效${RESET}"
+}
+
+# ============================================================================
+# 保存当前 Codex 配置为 profile
+# ============================================================================
+save_codex_profile() {
+    local current_mode
+    current_mode=$(get_current_codex_mode)
+
+    echo -e "${CYAN}当前 Codex 模式: ${BOLD}$current_mode${RESET}"
+    echo ""
+
+    local profile_name
+    profile_name=$(gum input --placeholder "输入 profile 名称 (如: official, proxy, backup)" --prompt "Profile 名称> ")
+
+    if [[ -z "$profile_name" ]]; then
+        echo -e "${RED}取消保存${RESET}"
+        return
+    fi
+
+    local desc
+    desc=$(gum input --placeholder "简短描述 (如: OpenAI官方, 中转)" --prompt "描述> ")
+
+    local profile_dir="$CONFIG_DIR/codex-profiles/${profile_name}"
+    mkdir -p "$profile_dir"
+
+    # 保存描述
+    echo "$desc" > "$profile_dir/description.txt"
+
+    # 保存 config.toml
+    [[ -f "$CODEX_CONFIG" ]] && cp "$CODEX_CONFIG" "$profile_dir/config.toml"
+
+    # 保存 auth.json
+    [[ -f "$CODEX_AUTH" ]] && cp "$CODEX_AUTH" "$profile_dir/auth.json"
+
+    echo -e "${GREEN}✓ Codex profile '${profile_name}' 已保存 (${desc})${RESET}"
+}
+
+# ============================================================================
+# 切换 Codex profile
+# ============================================================================
+switch_codex_profile() {
+    local profiles=()
+    local labels=()
+
+    while IFS='|' read -r name desc; do
+        [[ -z "$name" ]] && continue
+        profiles+=("$name")
+        labels+=("$name  →  $desc")
+    done < <(list_codex_profiles)
+
+    if [[ ${#profiles[@]} -eq 0 ]]; then
+        echo -e "${YELLOW}⚠ 没有已保存的 Codex profile${RESET}"
+        echo -e "${DIM}请先使用「保存当前配置」功能${RESET}"
+        return
+    fi
+
+    local current
+    current=$(get_current_codex_mode)
+    echo -e "${DIM}当前模式: $current${RESET}"
+    echo ""
+
+    local choice
+    choice=$(printf '%s\n' "${labels[@]}" | gum choose --header "选择要切换的 Codex Profile:")
+
+    if [[ -z "$choice" ]]; then
+        return
+    fi
+
+    local selected_name
+    selected_name=$(echo "$choice" | sed 's/  →.*//')
+
+    local profile_dir="$CONFIG_DIR/codex-profiles/${selected_name}"
+
+    if [[ ! -d "$profile_dir" ]]; then
+        echo -e "${RED}Profile 目录不存在${RESET}"
+        return
+    fi
+
+    # 先备份当前配置
+    local backup_ts
+    backup_ts=$(date +%Y%m%d_%H%M%S)
+    mkdir -p "$BACKUP_DIR/codex-$backup_ts"
+    [[ -f "$CODEX_CONFIG" ]] && cp "$CODEX_CONFIG" "$BACKUP_DIR/codex-$backup_ts/"
+    [[ -f "$CODEX_AUTH" ]] && cp "$CODEX_AUTH" "$BACKUP_DIR/codex-$backup_ts/"
+
+    # 恢复 profile
+    [[ -f "$profile_dir/config.toml" ]] && cp "$profile_dir/config.toml" "$CODEX_CONFIG"
+    [[ -f "$profile_dir/auth.json" ]] && cp "$profile_dir/auth.json" "$CODEX_AUTH"
+
+    local desc
+    desc=$(cat "$profile_dir/description.txt" 2>/dev/null || echo "$selected_name")
+
+    echo -e "${GREEN}✓ Codex 已切换到: ${BOLD}${desc}${RESET}"
+    echo -e "${DIM}备份保存在: $BACKUP_DIR/codex-$backup_ts/${RESET}"
+    echo -e "${YELLOW}提示: 请重启 Codex 应用以使新配置生效${RESET}"
+}
+
+# ============================================================================
+# 显示当前状态
+# ============================================================================
+show_status() {
+    echo ""
+    gum style \
+        --border rounded \
+        --border-foreground 39 \
+        --padding "0 2" \
+        "📊 当前状态"
+
+    echo ""
+
+    # AGY 状态
+    local agy_account
+    agy_account=$(get_current_agy_account)
+    local agy_model="unknown"
+    if [[ -f "$AGY_SETTINGS" ]]; then
+        agy_model=$(python3 -c "
+import json
+with open('$AGY_SETTINGS') as f:
+    print(json.load(f).get('model', 'default'))
+" 2>/dev/null || echo "unknown")
+    fi
+
+    echo -e "  ${MAGENTA}AGY (Gemini)${RESET}"
+    echo -e "  ├─ 账号: ${BOLD}$agy_account${RESET}"
+    echo -e "  └─ 模型: ${DIM}$agy_model${RESET}"
+    echo ""
+
+    # Codex 状态
+    local codex_mode
+    codex_mode=$(get_current_codex_mode)
+    local codex_model="unknown"
+    if [[ -f "$CODEX_CONFIG" ]]; then
+        codex_model=$(grep '^model ' "$CODEX_CONFIG" 2>/dev/null | head -1 | sed 's/model = //;s/"//g' || echo "unknown")
+    fi
+
+    echo -e "  ${BLUE}Codex${RESET}"
+    echo -e "  ├─ 模式: ${BOLD}$codex_mode${RESET}"
+    echo -e "  └─ 模型: ${DIM}$codex_model${RESET}"
+    echo ""
+
+    # Claude Code 状态
+    local claude_mode="未安装"
+    if [[ -f "$CLAUDE_SETTINGS" ]]; then
+        local claude_base_url
+        claude_base_url=$(python3 -c "
+import json
+with open('$CLAUDE_SETTINGS') as f:
+    data = json.load(f)
+url = data.get('env', {}).get('ANTHROPIC_BASE_URL', '')
+print(url if url else 'official')
+" 2>/dev/null || echo "unknown")
+
+        if [[ "$claude_base_url" == "official" || -z "$claude_base_url" ]]; then
+            claude_mode="官方 (Anthropic)"
+        else
+            claude_mode="中转: $claude_base_url"
+        fi
+    fi
+
+    echo -e "  ${GREEN}Claude Code${RESET}"
+    echo -e "  └─ 模式: ${BOLD}$claude_mode${RESET}"
+    echo ""
+
+    # 已保存的 profiles
+    local agy_count=0
+    local codex_count=0
+    local claude_count=0
+    local profile_path
+    for profile_path in "$CONFIG_DIR/agy-profiles"/*.json; do
+        [[ ! -f "$profile_path" ]] || agy_count=$((agy_count + 1))
+    done
+    for profile_path in "$CONFIG_DIR/codex-profiles"/*/; do
+        [[ ! -d "$profile_path" ]] || codex_count=$((codex_count + 1))
+    done
+    for profile_path in "$CONFIG_DIR/claude-profiles"/*.json; do
+        [[ ! -f "$profile_path" ]] || claude_count=$((claude_count + 1))
+    done
+
+    echo -e "  ${DIM}已保存 Profile: AGY($agy_count) | Codex($codex_count) | Claude($claude_count)${RESET}"
+    echo ""
+}
+
+# ============================================================================
+# 管理 Profiles（删除）
+# ============================================================================
+manage_profiles() {
+    local action
+    action=$(gum choose --header "管理 Profiles:" \
+        "🔍 查看所有 Profiles" \
+        "🗑️  删除 AGY Profile" \
+        "🗑️  删除 Codex Profile" \
+        "🗑️  删除 Claude Code Profile" \
+        "🔙 返回")
+
+    case "$action" in
+        "🔍 查看所有 Profiles")
+            echo ""
+            echo -e "${MAGENTA}${BOLD}── AGY Profiles ──${RESET}"
+            while IFS='|' read -r name email; do
+                [[ -z "$name" ]] && continue
+                echo -e "  • ${name}  →  ${email}"
+            done < <(list_agy_profiles)
+            [[ $(list_agy_profiles | wc -l) -eq 0 ]] && echo -e "  ${DIM}(空)${RESET}"
+
+            echo ""
+            echo -e "${BLUE}${BOLD}── Codex Profiles ──${RESET}"
+            while IFS='|' read -r name desc; do
+                [[ -z "$name" ]] && continue
+                echo -e "  • ${name}  →  ${desc}"
+            done < <(list_codex_profiles)
+            [[ $(list_codex_profiles | wc -l) -eq 0 ]] && echo -e "  ${DIM}(空)${RESET}"
+            
+            echo ""
+            echo -e "${GREEN}${BOLD}── Claude Code Profiles ──${RESET}"
+            local claude_count=0
+            if [[ -d "$CONFIG_DIR/claude-profiles" ]]; then
+                for f in "$CONFIG_DIR/claude-profiles"/*.json; do
+                    [[ -f "$f" ]] || continue
+                    local name
+                    name=$(basename "$f" .json)
+                    local desc
+                    desc=$(python3 -c "import json; print(json.load(open('$f')).get('description', ''))" 2>/dev/null)
+                    echo -e "  • ${name}  →  ${desc}"
+                    claude_count=$((claude_count+1))
+                done
+            fi
+            [[ $claude_count -eq 0 ]] && echo -e "  ${DIM}(空)${RESET}"
+            echo ""
+            ;;
+        "🗑️  删除 AGY Profile")
+            local profiles=()
+            while IFS='|' read -r name email; do
+                [[ -z "$name" ]] && continue
+                profiles+=("$name ($email)")
+            done < <(list_agy_profiles)
+            if [[ ${#profiles[@]} -eq 0 ]]; then
+                echo -e "${YELLOW}没有 AGY Profile 可删除${RESET}"
+                return
+            fi
+            local to_delete
+            to_delete=$(printf '%s\n' "${profiles[@]}" | gum choose --header "选择要删除的:")
+            if [[ -n "$to_delete" ]]; then
+                local del_name
+                del_name=$(echo "$to_delete" | sed 's/ (.*//')
+                if gum confirm "确认删除 AGY Profile '$del_name'?"; then
+                    rm -f "$CONFIG_DIR/agy-profiles/${del_name}.json"
+                    echo -e "${GREEN}✓ 已删除${RESET}"
+                fi
+            fi
+            ;;
+        "🗑️  删除 Codex Profile")
+            local profiles=()
+            while IFS='|' read -r name desc; do
+                [[ -z "$name" ]] && continue
+                profiles+=("$name ($desc)")
+            done < <(list_codex_profiles)
+            if [[ ${#profiles[@]} -eq 0 ]]; then
+                echo -e "${YELLOW}没有 Codex Profile 可删除${RESET}"
+                return
+            fi
+            local to_delete
+            to_delete=$(printf '%s\n' "${profiles[@]}" | gum choose --header "选择要删除的:")
+            if [[ -n "$to_delete" ]]; then
+                local del_name
+                del_name=$(echo "$to_delete" | sed 's/ (.*//')
+                if gum confirm "确认删除 Codex Profile '$del_name'?"; then
+                    rm -rf "$CONFIG_DIR/codex-profiles/${del_name}"
+                    echo -e "${GREEN}✓ 已删除${RESET}"
+                fi
+            fi
+            ;;
+        "🗑️  删除 Claude Code Profile")
+            local profiles=()
+            if [[ -d "$CONFIG_DIR/claude-profiles" ]]; then
+                for f in "$CONFIG_DIR/claude-profiles"/*.json; do
+                    [[ -f "$f" ]] || continue
+                    local name
+                    name=$(basename "$f" .json)
+                    profiles+=("$name")
+                done
+            fi
+            if [[ ${#profiles[@]} -eq 0 ]]; then
+                echo -e "${YELLOW}没有 Claude Code Profile 可删除${RESET}"
+                return
+            fi
+            local to_delete
+            to_delete=$(printf '%s\n' "${profiles[@]}" | gum choose --header "选择要删除的:")
+            if [[ -n "$to_delete" ]]; then
+                if gum confirm "确认删除 Claude Code Profile '$to_delete'?"; then
+                    rm -f "$CONFIG_DIR/claude-profiles/${to_delete}.json"
+                    echo -e "${GREEN}✓ 已删除${RESET}"
+                fi
+            fi
+            ;;
+        *)
+            return
+            ;;
+    esac
+}
+
+# ============================================================================
+# 快速切换 Codex 中转 API 开关
+# ============================================================================
+toggle_codex_proxy() {
+    if [[ ! -f "$CODEX_CONFIG" ]]; then
+        echo -e "${RED}Codex 配置文件不存在${RESET}"
+        return
+    fi
+
+    # 检查当前 model_provider
+    local current_provider
+    current_provider=$(grep '^model_provider' "$CODEX_CONFIG" 2>/dev/null | head -1 | sed 's/model_provider = //;s/"//g' || echo "")
+
+    if [[ -n "$current_provider" && "$current_provider" != "openai" ]]; then
+        local provider_name
+        provider_name=$(grep -A3 "\[model_providers\.$current_provider\]" "$CODEX_CONFIG" 2>/dev/null | grep 'name' | head -1 | sed 's/name = //;s/"//g' || echo "$current_provider")
+        echo -e "${DIM}当前: ${GREEN}中转已启用${RESET} → $provider_name"
+    else
+        echo -e "${DIM}当前: ${YELLOW}使用官方 OpenAI${RESET}"
+    fi
+
+    echo ""
+    local action
+    action=$(gum choose --header "Codex 中转 API 快速开关:" \
+        "🔀 切换到中转 (启用 model_provider)" \
+        "🔀 切换到官方 (禁用 model_provider)" \
+        "📝 编辑配置文件" \
+        "🔙 返回")
+
+    case "$action" in
+        "🔀 切换到中转 (启用 model_provider)")
+            # 列出已配置的 providers
+            local providers=()
+            while IFS= read -r line; do
+                local p_id
+                p_id=$(echo "$line" | sed 's/\[model_providers\.//;s/\]//')
+                local p_name
+                p_name=$(grep -A3 "$line" "$CODEX_CONFIG" | grep 'name' | head -1 | sed 's/name = //;s/"//g' || echo "$p_id")
+                providers+=("$p_id → $p_name")
+            done < <(grep '^\[model_providers\.' "$CODEX_CONFIG" 2>/dev/null)
+
+            if [[ ${#providers[@]} -eq 0 ]]; then
+                echo -e "${YELLOW}没有已配置的自定义 provider${RESET}"
+                echo -e "${DIM}请先在 ~/.codex/config.toml 中添加 [model_providers.xxx] 配置${RESET}"
+                echo ""
+                echo -e "${DIM}示例:${RESET}"
+                echo '  [model_providers.my-proxy]'
+                echo '  name = "My Proxy"'
+                echo '  base_url = "https://your-proxy.com/v1"'
+                echo '  env_key = "MY_PROXY_API_KEY"'
+                echo '  wire_api = "responses"'
+                return
+            fi
+
+            local choice
+            choice=$(printf '%s\n' "${providers[@]}" | gum choose --header "选择 Provider:")
+
+            if [[ -z "$choice" ]]; then
+                return
+            fi
+
+            local selected_id
+            selected_id=$(echo "$choice" | sed 's/ →.*//')
+
+            cp "$CODEX_CONFIG" "$CODEX_CONFIG.bak"
+
+            # 更新或添加 model_provider
+            if grep -q '^model_provider' "$CODEX_CONFIG"; then
+                sed -i '' "s/^model_provider = .*/model_provider = \"$selected_id\"/" "$CODEX_CONFIG"
+            else
+                sed -i '' "s/^model = .*/&\nmodel_provider = \"$selected_id\"/" "$CODEX_CONFIG"
+            fi
+
+            echo -e "${GREEN}✓ 已切换到中转: ${BOLD}$choice${RESET}"
+            echo -e "${YELLOW}请重启 Codex 生效${RESET}"
+            ;;
+        "🔀 切换到官方 (禁用 model_provider)")
+            cp "$CODEX_CONFIG" "$CODEX_CONFIG.bak"
+
+            # 注释掉 model_provider 行
+            sed -i '' 's/^model_provider = .*$/# &/' "$CODEX_CONFIG"
+
+            echo -e "${GREEN}✓ 已切换到官方 OpenAI${RESET}"
+            echo -e "${YELLOW}请重启 Codex 生效${RESET}"
+            ;;
+        "📝 编辑配置文件")
+            echo -e "${DIM}打开配置文件编辑...${RESET}"
+            ${EDITOR:-vim} "$CODEX_CONFIG"
+            ;;
+        *)
+            return
+            ;;
+    esac
+}
+
+# ============================================================================
+# Claude Code: 保存当前配置
+# ============================================================================
+save_claude_profile() {
+    if [[ ! -f "$CLAUDE_SETTINGS" ]]; then
+        echo -e "${RED}Claude Code settings.json 不存在${RESET}"
+        return
+    fi
+
+    local current_url
+    current_url=$(python3 -c "
+import json
+with open('$CLAUDE_SETTINGS') as f:
+    data = json.load(f)
+print(data.get('env', {}).get('ANTHROPIC_BASE_URL', '官方'))
+" 2>/dev/null || echo "unknown")
+
+    echo -e "${CYAN}当前 Claude Code 端点: ${BOLD}$current_url${RESET}"
+    echo ""
+
+    local profile_name
+    profile_name=$(gum input --placeholder "输入 profile 名称 (如: official, proxy)" --prompt "Profile 名称> ")
+
+    [[ -z "$profile_name" ]] && { echo -e "${RED}取消保存${RESET}"; return; }
+
+    local desc
+    desc=$(gum input --placeholder "简短描述 (如: 官方, 中转)" --prompt "描述> ")
+
+    local profile_file="$CONFIG_DIR/claude-profiles/${profile_name}.json"
+
+    python3 -c "
+import json
+with open('$CLAUDE_SETTINGS') as f:
+    settings = json.load(f)
+profile = {
+    'description': '$desc',
+    'created': '$(date -Iseconds)',
+    'settings': settings
+}
+with open('$profile_file', 'w') as f:
+    json.dump(profile, f, indent=2)
+"
+    echo -e "${GREEN}✓ Claude profile '${profile_name}' 已保存 (${desc})${RESET}"
+}
+
+# ============================================================================
+# Claude Code: 切换 Profile
+# ============================================================================
+switch_claude_profile() {
+    local profiles=()
+    local labels=()
+
+    if [[ -d "$CONFIG_DIR/claude-profiles" ]]; then
+        for f in "$CONFIG_DIR/claude-profiles"/*.json; do
+            [[ -f "$f" ]] || continue
+            local name
+            name=$(basename "$f" .json)
+            local desc
+            desc=$(python3 -c "
+import json
+with open('$f') as fp:
+    print(json.load(fp).get('description', ''))
+" 2>/dev/null || echo "")
+            profiles+=("$name")
+            labels+=("$name  →  $desc")
+        done
+    fi
+
+    if [[ ${#profiles[@]} -eq 0 ]]; then
+        echo -e "${YELLOW}⚠ 没有已保存的 Claude profile${RESET}"
+        return
+    fi
+
+    local choice
+    choice=$(printf '%s\n' "${labels[@]}" | gum choose --header "选择 Claude Code Profile:")
+    [[ -z "$choice" ]] && return
+
+    local selected_name
+    selected_name=$(echo "$choice" | sed 's/  →.*//')
+    local profile_file="$CONFIG_DIR/claude-profiles/${selected_name}.json"
+
+    # 备份
+    local backup_ts
+    backup_ts=$(date +%Y%m%d_%H%M%S)
+    mkdir -p "$BACKUP_DIR/claude-$backup_ts"
+    [[ -f "$CLAUDE_SETTINGS" ]] && cp "$CLAUDE_SETTINGS" "$BACKUP_DIR/claude-$backup_ts/"
+
+    # 恢复
+    python3 -c "
+import json
+with open('$profile_file') as f:
+    profile = json.load(f)
+with open('$CLAUDE_SETTINGS', 'w') as f:
+    json.dump(profile['settings'], f, indent=2)
+    f.write('\n')
+"
+
+    echo -e "${GREEN}✓ Claude Code 已切换到: ${BOLD}${selected_name}${RESET}"
+    echo -e "${YELLOW}请重启 claude 以使新配置生效${RESET}"
+}
+
+# ============================================================================
+# Claude Code: 中转快速开关
+# ============================================================================
+toggle_claude_proxy() {
+    if [[ ! -f "$CLAUDE_SETTINGS" ]]; then
+        echo -e "${RED}Claude Code settings.json 不存在${RESET}"
+        return
+    fi
+
+    local current_url
+    current_url=$(python3 -c "
+import json
+with open('$CLAUDE_SETTINGS') as f:
+    data = json.load(f)
+url = data.get('env', {}).get('ANTHROPIC_BASE_URL', '')
+print(url if url else '(官方)')
+" 2>/dev/null)
+
+    if [[ "$current_url" == "(官方)" ]]; then
+        echo -e "${DIM}当前: ${YELLOW}官方 Anthropic${RESET}"
+    else
+        echo -e "${DIM}当前: ${GREEN}中转${RESET} → $current_url"
+    fi
+
+    echo ""
+    local action
+    action=$(gum choose --header "Claude Code 中转开关:" \
+        "🔀 设置中转 (Token + Base URL)" \
+        "🔀 切回官方 (清除 env)" \
+        "📝 编辑 settings.json" \
+        "🔙 返回")
+
+    case "$action" in
+        "🔀 设置中转 (Token + Base URL)")
+            local token
+            token=$(gum input --placeholder "ANTHROPIC_AUTH_TOKEN" --prompt "Token> " --password)
+            local base_url
+            base_url=$(gum input --placeholder "Base URL (如 https://your-proxy.example.com)" --prompt "URL> ")
+
+            [[ -z "$token" || -z "$base_url" ]] && { echo -e "${RED}取消${RESET}"; return; }
+
+            cp "$CLAUDE_SETTINGS" "$CLAUDE_SETTINGS.bak"
+
+            python3 -c "
+import json
+with open('$CLAUDE_SETTINGS') as f:
+    data = json.load(f)
+if 'env' not in data:
+    data['env'] = {}
+data['env']['ANTHROPIC_AUTH_TOKEN'] = '$token'
+data['env']['ANTHROPIC_BASE_URL'] = '$base_url'
+with open('$CLAUDE_SETTINGS', 'w') as f:
+    json.dump(data, f, indent=2)
+    f.write('\n')
+"
+            echo -e "${GREEN}✓ Claude Code 已切换到中转: ${BOLD}$base_url${RESET}"
+            echo -e "${YELLOW}请重启 claude 生效${RESET}"
+            ;;
+        "🔀 切回官方 (清除 env)")
+            cp "$CLAUDE_SETTINGS" "$CLAUDE_SETTINGS.bak"
+
+            python3 -c "
+import json
+with open('$CLAUDE_SETTINGS') as f:
+    data = json.load(f)
+if 'env' in data:
+    data['env'].pop('ANTHROPIC_AUTH_TOKEN', None)
+    data['env'].pop('ANTHROPIC_BASE_URL', None)
+    if not data['env']:
+        del data['env']
+with open('$CLAUDE_SETTINGS', 'w') as f:
+    json.dump(data, f, indent=2)
+    f.write('\n')
+"
+            echo -e "${GREEN}✓ Claude Code 已切回官方 Anthropic${RESET}"
+            echo -e "${YELLOW}请重启 claude 生效${RESET}"
+            ;;
+        "📝 编辑 settings.json")
+            ${EDITOR:-vim} "$CLAUDE_SETTINGS"
+            ;;
+        *)
+            return
+            ;;
+    esac
+}
+
+# ============================================================================
+# AGY 重新登录新账号
+# ============================================================================
+agy_new_login() {
+    echo -e "${CYAN}准备登录新的 Google 账号到 AGY...${RESET}"
+    echo ""
+
+    if gum confirm "是否先保存当前账号为 Profile?"; then
+        save_agy_profile
+        echo ""
+    fi
+
+    echo -e "${YELLOW}将清除当前 OAuth 凭据并触发重新登录${RESET}"
+    echo -e "${DIM}提示: 登录后请再次运行 ai-switch 保存新账号${RESET}"
+    echo ""
+
+    if gum confirm "确认清除当前凭据?"; then
+        # 备份
+        local backup_ts
+        backup_ts=$(date +%Y%m%d_%H%M%S)
+        mkdir -p "$BACKUP_DIR/agy-prelogin-$backup_ts"
+        
+        local current_keychain
+        current_keychain=$(security find-generic-password -s "gemini" -a "antigravity" -w 2>/dev/null || echo "")
+        if [[ -n "$current_keychain" ]]; then
+            echo "$current_keychain" > "$BACKUP_DIR/agy-prelogin-$backup_ts/keychain_token_backup.txt"
+        fi
+
+        # 清除凭据
+        security delete-generic-password -s "gemini" -a "antigravity" >/dev/null 2>&1 || true
+
+        echo -e "${GREEN}✓ 凭据已清除，备份在 $BACKUP_DIR/agy-prelogin-$backup_ts/${RESET}"
+        echo -e "${BOLD}请运行 'agy' 触发重新登录${RESET}"
+    fi
+}
+
+# ============================================================================
+# 主菜单
+# ============================================================================
+main_menu() {
+    while true; do
+        show_banner
+        show_status
+
+        local choice
+        choice=$(gum choose --header "请选择操作:" \
+            "🔀 切换 AGY 账号" \
+            "🔀 切换 Codex 配置" \
+            "💬 跨 Provider 恢复 Codex 会话" \
+            "🔀 切换 Claude Code 配置" \
+            "🔌 Codex 中转 API 快速开关" \
+            "🔌 Claude Code 中转快速开关" \
+            "━━━━━━━━━━━━━━━━━━" \
+            "💾 保存当前 AGY 配置为 Profile" \
+            "💾 保存当前 Codex 配置为 Profile" \
+            "💾 保存当前 Claude Code 配置为 Profile" \
+            "🆕 AGY 登录新账号" \
+            "━━━━━━━━━━━━━━━━━━" \
+            "📋 管理 Profiles" \
+            "❌ 退出" || echo "exit")
+
+        echo ""
+
+        case "$choice" in
+            "🔀 切换 AGY 账号")
+                switch_agy_profile
+                ;;
+            "🔀 切换 Codex 配置")
+                switch_codex_profile
+                ;;
+            "💬 跨 Provider 恢复 Codex 会话")
+                resume_codex_session || echo -e "${YELLOW}恢复已取消或未完成${RESET}"
+                ;;
+            "🔀 切换 Claude Code 配置")
+                switch_claude_profile
+                ;;
+            "🔌 Codex 中转 API 快速开关")
+                toggle_codex_proxy
+                ;;
+            "🔌 Claude Code 中转快速开关")
+                toggle_claude_proxy
+                ;;
+            "💾 保存当前 AGY 配置为 Profile")
+                save_agy_profile
+                ;;
+            "💾 保存当前 Codex 配置为 Profile")
+                save_codex_profile
+                ;;
+            "💾 保存当前 Claude Code 配置为 Profile")
+                save_claude_profile
+                ;;
+            "🆕 AGY 登录新账号")
+                agy_new_login
+                ;;
+            "📋 管理 Profiles")
+                manage_profiles
+                ;;
+            "❌ 退出"|"exit"|"━━━━━━━━━━━━━━━━━━")
+                [[ "$choice" == "━━━━━━━━━━━━━━━━━━" ]] && continue
+                echo -e "${DIM}Bye! 👋${RESET}"
+                exit 0
+                ;;
+        esac
+
+        echo ""
+        gum confirm "继续操作?" || break
+        clear
+    done
+}
+
+# ============================================================================
+# CLI 快捷命令支持
+# ============================================================================
+resume_codex_session() {
+    python3 "$AI_SWITCH_PREFIX/lib/ai-switch/codex_resume.py" "$@"
+}
+
+case "${1:-}" in
+    version|-v|--version)
+        echo "ai-switch $AI_SWITCH_VERSION"
+        ;;
+    status|s)
+        show_status
+        ;;
+    agy|a)
+        check_deps
+        init_config
+        case "${2:-}" in
+            save)   save_agy_profile ;;
+            switch) switch_agy_profile ;;
+            login)  agy_new_login ;;
+            *)      switch_agy_profile ;;
+        esac
+        ;;
+    codex|c)
+        if [[ "${2:-}" == "resume" ]]; then
+            resume_codex_session "${@:3}"
+            exit $?
+        fi
+        check_deps
+        init_config
+        case "${2:-}" in
+            save)   save_codex_profile ;;
+            switch) switch_codex_profile ;;
+            proxy)  toggle_codex_proxy ;;
+            *)      switch_codex_profile ;;
+        esac
+        ;;
+    claude)
+        check_deps
+        init_config
+        case "${2:-}" in
+            save)   save_claude_profile ;;
+            switch) switch_claude_profile ;;
+            proxy)  toggle_claude_proxy ;;
+            *)      switch_claude_profile ;;
+        esac
+        ;;
+    help|h|-h|--help)
+        echo "ai-switch - AI 助手多账号切换工具"
+        echo ""
+        echo "用法:"
+        echo "  ai-switch               # 打开交互式 TUI 菜单"
+        echo "  ai-switch status        # 显示当前状态"
+        echo "  ai-switch agy           # 快捷切换 AGY 账号"
+        echo "  ai-switch codex         # 快捷切换 Codex 配置"
+        echo "  ai-switch claude        # 快捷切换 Claude Code 配置"
+        echo "  ai-switch --version     # 显示版本"
+        echo ""
+        echo "子命令 (agy, codex, claude):"
+        echo "  <cmd> save              # 保存当前配置为 Profile"
+        echo "  <cmd> proxy             # 中转 API 快速开关 (Codex/Claude)"
+        echo "  codex resume            # 跨 Provider 搜索并用当前配置恢复会话"
+        echo "  codex resume --list     # 列出全部项目的未归档 CLI/IDE 会话"
+        echo "  codex resume <ID>       # 用当前配置恢复指定会话"
+        echo "  codex resume <ID> --dry-run  # 预览恢复命令"
+        echo "  agy login               # 登录新 AGY 账号"
+        echo ""
+        ;;
+    *)
+        check_deps
+        init_config
+        main_menu
+        ;;
+esac

@@ -1,0 +1,47 @@
+#compdef ai-switch
+
+local -a commands actions
+if (( CURRENT == 2 )); then
+    commands=(
+        'status:显示当前状态'
+        'agy:切换 Gemini 账号'
+        'codex:切换 Codex 配置'
+        'claude:切换 Claude Code 配置'
+        'help:显示帮助'
+        'version:显示版本'
+        '--help:显示帮助'
+        '--version:显示版本'
+    )
+    _describe '命令' commands
+    return
+fi
+
+case $words[2] in
+    agy|a) actions=('save:保存配置' 'switch:切换配置' 'login:登录新账号') ;;
+    codex|c) actions=('save:保存配置' 'switch:切换配置' 'proxy:切换中转' 'resume:跨 Provider 恢复会话') ;;
+    claude) actions=('save:保存配置' 'switch:切换配置' 'proxy:切换中转') ;;
+    *) return ;;
+esac
+if (( CURRENT == 3 )); then
+    _describe '操作' actions
+    return
+fi
+
+if [[ $words[2] == (codex|c) && $words[3] == resume ]]; then
+    # Completion never starts Codex or reads private conversation titles.
+    if [[ $words[CURRENT-1] == (-C|--cd) ]]; then
+        _directories
+    elif [[ $words[CURRENT-1] == --model ]]; then
+        _message '输入当前服务支持的模型名'
+    else
+        local -a flags=(
+            '--list:只列出会话'
+            '--dry-run:预览恢复命令'
+            '--model:指定模型'
+            '--cd:指定工作目录'
+            '-C:指定工作目录'
+            '--help:显示帮助'
+        )
+        _describe '选项（也可以输入会话 ID）' flags
+    fi
+fi
