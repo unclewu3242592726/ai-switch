@@ -7,7 +7,7 @@
 #
 set -euo pipefail
 
-AI_SWITCH_VERSION="1.1.0"
+AI_SWITCH_VERSION="1.2.0"
 # Resolve symlinks so Homebrew-bin links and custom installation prefixes work.
 AI_SWITCH_SOURCE="${BASH_SOURCE[0]}"
 while [[ -L "$AI_SWITCH_SOURCE" ]]; do
@@ -129,24 +129,52 @@ except Exception as e:
 }
 
 # ============================================================================
-# 获取当前 Codex 模式
+# 获取当前 Codex 模式（简短摘要）
 # ============================================================================
 get_current_codex_mode() {
     if [[ -f "$CODEX_CONFIG" ]]; then
-        # 检查是否配置了自定义 model_provider
         local provider
         provider=$(grep '^model_provider' "$CODEX_CONFIG" 2>/dev/null | head -1 | sed 's/model_provider = //;s/"//g' || echo "")
-
         if [[ -n "$provider" && "$provider" != "openai" ]]; then
-            # 获取 provider 名称
             local provider_name
-            provider_name=$(grep -A3 "\[model_providers\.$provider\]" "$CODEX_CONFIG" 2>/dev/null | grep 'name' | head -1 | sed 's/name = //;s/"//g' || echo "$provider")
+            provider_name=$(grep -A5 "\[model_providers\.$provider\]" "$CODEX_CONFIG" 2>/dev/null | grep '^name' | head -1 | sed 's/name = //;s/"//g' || echo "$provider")
             echo "中转: $provider_name"
         else
             echo "官方 (OpenAI)"
         fi
     else
         echo "未配置"
+    fi
+}
+
+# ============================================================================
+# 获取当前 Codex 详细信息（返回关联数组键值对，用换行分隔）
+# ============================================================================
+get_codex_info() {
+    # Returns lines: key=value
+    if [[ ! -f "$CODEX_CONFIG" ]]; then
+        echo "mode=未配置"
+        return
+    fi
+    local provider model base_url provider_name wire_api
+    provider=$(grep '^model_provider' "$CODEX_CONFIG" 2>/dev/null | head -1 | sed 's/model_provider *= *//;s/"//g' || echo "")
+    model=$(grep '^model ' "$CODEX_CONFIG" 2>/dev/null | head -1 | sed 's/model *= *//;s/"//g' || echo "")
+
+    if [[ -z "$provider" || "$provider" == "openai" ]]; then
+        echo "mode=官方 (OpenAI)"
+        echo "provider=openai"
+        echo "base_url=https://api.openai.com"
+        echo "model=${model:-default}"
+    else
+        provider_name=$(grep -A10 "\[model_providers\.$provider\]" "$CODEX_CONFIG" 2>/dev/null | grep '^name' | head -1 | sed 's/name *= *//;s/"//g' || echo "$provider")
+        base_url=$(grep -A10 "\[model_providers\.$provider\]" "$CODEX_CONFIG" 2>/dev/null | grep '^base_url' | head -1 | sed 's/base_url *= *//;s/"//g' || echo "")
+        wire_api=$(grep -A10 "\[model_providers\.$provider\]" "$CODEX_CONFIG" 2>/dev/null | grep '^wire_api' | head -1 | sed 's/wire_api *= *//;s/"//g' || echo "")
+        echo "mode=中转: $provider_name"
+        echo "provider=$provider"
+        echo "provider_name=$provider_name"
+        echo "base_url=${base_url:-未知}"
+        echo "wire_api=${wire_api:-}"
+        echo "model=${model:-default}"
     fi
 }
 
@@ -349,14 +377,38 @@ with open('$profile_file') as f:
 # 保存当前 Codex 配置为 profile
 # ============================================================================
 save_codex_profile() {
-    local current_mode
-    current_mode=$(get_current_codex_mode)
+    local codex_mode codex_provider_name codex_base_url codex_model codex_provider
+    while IFS='=' read -r key val; do
+        case "$key" in
+            mode)          codex_mode="$val" ;;
+            provider)      codex_provider="$val" ;;
+            provider_name) codex_provider_name="$val" ;;
+            base_url)      codex_base_url="$val" ;;
+            model)         codex_model="$val" ;;
+        esac
+    done < <(get_codex_info)
 
-    echo -e "${CYAN}当前 Codex 模式: ${BOLD}$current_mode${RESET}"
+    echo -e "${CYAN}当前 Codex 配置:${RESET}"
+    echo -e "  模式: ${BOLD}$codex_mode${RESET}"
+    echo -e "  端点: ${DIM}${codex_base_url:-https://api.openai.com}${RESET}"
+    echo -e "  模型: ${DIM}$codex_model${RESET}"
     echo ""
 
+    # 根据当前模式给出建议名称/描述
+    local suggested_name suggested_desc
+    if [[ -z "$codex_provider" || "$codex_provider" == "openai" ]]; then
+        suggested_name="official"
+        suggested_desc="OpenAI官方"
+    else
+        suggested_name="${codex_provider}"
+        suggested_desc="${codex_provider_name:-中转}"
+    fi
+
     local profile_name
-    profile_name=$(gum input --placeholder "输入 profile 名称 (如: official, proxy, backup)" --prompt "Profile 名称> ")
+    profile_name=$(gum input \
+        --placeholder "输入 profile 名称 (如: official, proxy, backup)" \
+        --prompt "Profile 名称> " \
+        --value "$suggested_name")
 
     if [[ -z "$profile_name" ]]; then
         echo -e "${RED}取消保存${RESET}"
@@ -364,7 +416,10 @@ save_codex_profile() {
     fi
 
     local desc
-    desc=$(gum input --placeholder "简短描述 (如: OpenAI官方, 中转)" --prompt "描述> ")
+    desc=$(gum input \
+        --placeholder "简短描述 (如: OpenAI官方, 中转)" \
+        --prompt "描述> " \
+        --value "$suggested_desc")
 
     local profile_dir="$CONFIG_DIR/codex-profiles/${profile_name}"
     mkdir -p "$profile_dir"
@@ -379,6 +434,18 @@ save_codex_profile() {
     [[ -f "$CODEX_AUTH" ]] && cp "$CODEX_AUTH" "$profile_dir/auth.json"
 
     echo -e "${GREEN}✓ Codex profile '${profile_name}' 已保存 (${desc})${RESET}"
+
+    # 若当前是中转，且没有 official profile，提示保存官方版本
+    if [[ "$codex_provider" != "openai" && -z "$codex_provider" ]]; then
+        :
+    elif [[ "$codex_provider" != "openai" ]]; then
+        if [[ ! -d "$CONFIG_DIR/codex-profiles/official" ]]; then
+            echo ""
+            echo -e "${YELLOW}💡 提示：当前为中转配置，尚未保存「官方」profile。${RESET}"
+            echo -e "${DIM}如需切换至官方 OpenAI，请先在 ~/.codex/config.toml 移除 model_provider 行，${RESET}"
+            echo -e "${DIM}然后再运行「保存当前配置」并命名为 official。${RESET}"
+        fi
+    fi
 }
 
 # ============================================================================
@@ -438,7 +505,46 @@ switch_codex_profile() {
 
     echo -e "${GREEN}✓ Codex 已切换到: ${BOLD}${desc}${RESET}"
     echo -e "${DIM}备份保存在: $BACKUP_DIR/codex-$backup_ts/${RESET}"
+
+    # 显示切换后的新配置详情
+    echo ""
+    local new_mode="" new_base_url="" new_model="" new_provider_name=""
+    while IFS='=' read -r k v; do
+        case "$k" in
+            mode)          new_mode="$v" ;;
+            provider_name) new_provider_name="$v" ;;
+            base_url)      new_base_url="$v" ;;
+            model)         new_model="$v" ;;
+        esac
+    done < <(get_codex_info)
+    echo -e "  模式: ${BOLD}$new_mode${RESET}"
+    [[ -n "$new_provider_name" ]] && echo -e "  Provider: ${DIM}$new_provider_name${RESET}"
+    echo -e "  端点: ${DIM}${new_base_url:-https://api.openai.com}${RESET}"
+    echo -e "  模型: ${DIM}$new_model${RESET}"
+    echo ""
     echo -e "${YELLOW}提示: 请重启 Codex 应用以使新配置生效${RESET}"
+}
+
+# ============================================================================
+# 单行状态摘要（适合 shell prompt 或脚本）
+# ============================================================================
+show_status_short() {
+    local _agy="" _codex_mode="" _codex_model="" _claude=""
+    _agy=$(get_current_agy_account)
+    while IFS='=' read -r k v; do
+        case "$k" in
+            mode)  _codex_mode="$v" ;;
+            model) _codex_model="$v" ;;
+        esac
+    done < <(get_codex_info)
+    if [[ -f "$CLAUDE_SETTINGS" ]]; then
+        local _cu
+        _cu=$(python3 -c "import json; d=json.load(open('$CLAUDE_SETTINGS')); print(d.get('env',{}).get('ANTHROPIC_BASE_URL',''))" 2>/dev/null)
+        _claude="${_cu:-官方}"
+    else
+        _claude="未安装"
+    fi
+    echo "AGY:${_agy} | Codex:${_codex_mode}/${_codex_model} | Claude:${_claude}"
 }
 
 # ============================================================================
@@ -471,17 +577,30 @@ with open('$AGY_SETTINGS') as f:
     echo -e "  └─ 模型: ${DIM}$agy_model${RESET}"
     echo ""
 
-    # Codex 状态
-    local codex_mode
-    codex_mode=$(get_current_codex_mode)
-    local codex_model="unknown"
-    if [[ -f "$CODEX_CONFIG" ]]; then
-        codex_model=$(grep '^model ' "$CODEX_CONFIG" 2>/dev/null | head -1 | sed 's/model = //;s/"//g' || echo "unknown")
-    fi
+    # Codex 状态（详细）
+    local codex_mode="" codex_provider_name="" codex_base_url="" codex_model="" codex_wire_api=""
+    while IFS='=' read -r key val; do
+        case "$key" in
+            mode)          codex_mode="$val" ;;
+            provider_name) codex_provider_name="$val" ;;
+            base_url)      codex_base_url="$val" ;;
+            model)         codex_model="$val" ;;
+            wire_api)      codex_wire_api="$val" ;;
+        esac
+    done < <(get_codex_info)
 
     echo -e "  ${BLUE}Codex${RESET}"
     echo -e "  ├─ 模式: ${BOLD}$codex_mode${RESET}"
-    echo -e "  └─ 模型: ${DIM}$codex_model${RESET}"
+    if [[ -n "$codex_provider_name" ]]; then
+        echo -e "  ├─ Provider: ${DIM}$codex_provider_name${RESET}"
+    fi
+    echo -e "  ├─ 端点: ${DIM}${codex_base_url:-https://api.openai.com}${RESET}"
+    echo -e "  ├─ 模型: ${DIM}$codex_model${RESET}"
+    if [[ -n "$codex_wire_api" ]]; then
+        echo -e "  └─ API类型: ${DIM}$codex_wire_api${RESET}"
+    else
+        echo -e "  └─ API类型: ${DIM}chat${RESET}"
+    fi
     echo ""
 
     # Claude Code 状态
@@ -778,7 +897,10 @@ case "${1:-}" in
         echo "ai-switch $AI_SWITCH_VERSION"
         ;;
     status|s)
-        show_status
+        case "${2:-}" in
+            short|1line) show_status_short ;;
+            *)           show_status ;;
+        esac
         ;;
     agy|a)
         check_deps
@@ -816,18 +938,24 @@ case "${1:-}" in
         echo ""
         echo "用法:"
         echo "  ai-switch               # 打开交互式 TUI 菜单"
-        echo "  ai-switch status        # 显示当前状态"
+        echo "  ai-switch status        # 显示当前详细状态（含 Codex provider/端点/模型）"
+        echo "  ai-switch status short  # 单行摘要（适合放进 shell prompt 或脚本）"
         echo "  ai-switch agy           # 快捷切换 AGY 账号"
         echo "  ai-switch codex         # 快捷切换 Codex 配置"
         echo "  ai-switch claude        # 快捷切换 Claude Code 配置"
         echo "  ai-switch --version     # 显示版本"
         echo ""
         echo "子命令 (agy, codex, claude):"
-        echo "  <cmd> save              # 保存当前配置为 Profile"
+        echo "  <cmd> save              # 保存当前配置为 Profile（自动推断名称/描述）"
         echo "  codex resume            # 跨 Provider 搜索并用当前配置恢复会话"
         echo "  codex resume --list     # 列出全部项目的未归档 CLI/IDE 会话"
         echo "  codex resume <ID>       # 用当前配置恢复指定会话"
         echo "  codex resume <ID> --dry-run  # 预览恢复命令"
+        echo ""
+        echo "切换 Codex 至官方 OpenAI 的步骤:"
+        echo "  1. 编辑 ~/.codex/config.toml，注释或删除 model_provider 行"
+        echo "  2. ai-switch codex save  # 以 'official' 命名保存"
+        echo "  3. 下次通过 ai-switch codex 选择 official 即可切换"
         echo ""
         ;;
     *)

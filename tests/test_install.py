@@ -26,7 +26,7 @@ class InstallTests(unittest.TestCase):
     def test_install_upgrade_completion_uninstall(self):
         self.install()
         exe = self.prefix / 'bin/ai-switch'
-        self.assertIn('1.1.0', subprocess.check_output([str(exe), '--version'], text=True))
+        self.assertIn('1.2.0', subprocess.check_output([str(exe), '--version'], text=True))
         self.assertIn('--dry-run', subprocess.check_output([str(exe), 'codex', 'resume', '--help'], text=True))
         original = self.rc.read_text()
         self.install()

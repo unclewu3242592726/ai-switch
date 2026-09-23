@@ -4,8 +4,13 @@ import hashlib
 from pathlib import Path
 import tarfile
 
+import re
+
 root = Path(__file__).resolve().parent
-name = 'ai-switch-1.1.0'
+# Read version from the script itself to keep it DRY
+_ver_match = re.search(r'^AI_SWITCH_VERSION="([^"]+)"', (root / 'bin/ai-switch').read_text(), re.M)
+version = _ver_match.group(1) if _ver_match else '0.0.0'
+name = f'ai-switch-{version}'
 files = [
     'README.md', 'install.sh', 'uninstall.sh', 'install.py', 'build.py',
     'bin/ai-switch', 'lib/ai-switch/codex_resume.py',
