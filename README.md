@@ -2,31 +2,18 @@
 
 在 macOS 上切换 Gemini / AGY、Codex 和 Claude Code 配置，并跨 provider 恢复 Codex 会话。
 
-## 在另一台 Mac 安装
+## 安装
 
-需要 macOS、Bash、Python 3.9+。交互菜单使用 `gum`；相应 AI CLI 需自行安装和登录。
-默认终端 zsh 支持自动补全。Intel 和 Apple Silicon 使用同一份脚本包；目前仅在本机 macOS 上验证。
-
-如果已经安装 Homebrew：
+需要 macOS 和 Go 1.23+（`brew install go`）。
+项目为单个 Go 二进制，不再依赖 Python 和 gum；交互界面使用 charmbracelet/huh + lipgloss（编译进二进制）。
 
 ```bash
-brew install gum python
-```
-
-将 `ai-switch-1.1.0.tar.gz` 和对应的 `.sha256` 文件复制到另一台 Mac，在同一个目录运行：
-
-```bash
-shasum -a 256 -c ai-switch-1.1.0.tar.gz.sha256
-tar -xzf ai-switch-1.1.0.tar.gz
-cd ai-switch-1.1.0
-./install.sh
+./install.sh            # 构建并安装到 ~/.local（--prefix 可自定义，--no-shell 不改 .zshrc）
 source "${ZDOTDIR:-$HOME}/.zshrc"
 ai-switch --version
 ```
 
-安装默认写入 `~/.local/bin`、`~/.local/lib/ai-switch`、`~/.local/share`。
-安装器在 `.zshrc`（遵循 `ZDOTDIR`）加入一个有明确起止标记的加载块，自动设置 PATH 和补全。
-已有 shell 配置会备份。也可用 `./install.sh --no-shell` 自行管理 shell，或用 `--prefix /目标目录` 自定义安装位置。
+安装器在 `.zshrc` 加入带起止标记的加载块（自动备份），设置 PATH 和 zsh 补全。
 
 ## 使用与补全
 
@@ -50,36 +37,15 @@ ai-switch codex resume <ID> --cd /新的工作目录
 
 ## 升级和卸载
 
-解压新版本后再运行 `./install.sh` 即可升级；不需要先卸载。
-被覆盖的程序和 shell 配置会备份到 `~/.local/share/ai-switch-backups/`。
+重新运行 `./install.sh` 即升级。卸载：`./uninstall.sh`（保留账号配置、聊天记录和备份）。
 
-在解压后的安装包目录运行：
-
-```bash
-./uninstall.sh
-# 自定义安装位置时：
-./uninstall.sh --prefix /原安装目录
-```
-
-卸载只移除安装记录中未被修改的程序文件，以及 `.zshrc` 的 ai-switch 加载块；保留账号配置、聊天记录和备份。
-卸载后重新打开终端使 PATH 和补全状态刷新。
-
-## 配置和分发范围
+## 配置范围
 
 - `~/.config/ai-switch/`：本机保存的 Profiles 和配置备份。
-- Codex：使用 `CODEX_HOME`，未设置时使用 `~/.codex`。
-- Claude Code：使用 `CLAUDE_CONFIG_DIR`，未设置时使用 `~/.claude`。
-- AGY：使用 `~/.gemini`。
+- Codex：`CODEX_HOME`（默认 `~/.codex`）；Claude Code：`CLAUDE_CONFIG_DIR`（默认 `~/.claude`）；AGY：`~/.gemini`，凭据在 Keychain（service=gemini, account=antigravity）。
 
-安装包不包含账号信息、API Key、已保存 Profiles 或聊天记录。安装程序不会自动同步不同 Mac 的对话。
-`codex resume` 的统一列表仅覆盖当前 Mac、当前 `CODEX_HOME` 中的未归档 CLI/IDE 会话。
-
-## 从源码制作安装包
+## 开发
 
 ```bash
-python3 -m unittest discover -s tests
-python3 build.py
+go vet ./... && go test ./...
 ```
-
-产物位于 `dist/`，可以通过 AirDrop、文件共享或 Git 仓库分发。本项目未发布到公开仓库或 Homebrew tap。
-构建脚本采用文件白名单，不会将用户配置目录、安装备份和聊天数据放进压缩包。

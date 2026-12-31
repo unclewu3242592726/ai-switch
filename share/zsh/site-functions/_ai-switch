@@ -4,9 +4,10 @@ local -a commands actions
 if (( CURRENT == 2 )); then
     commands=(
         'status:显示当前状态'
-        'agy:切换 Gemini 账号'
+        'agy:切换 AGY 账号 / API 配置'
         'codex:切换 Codex 配置'
         'claude:切换 Claude Code 配置'
+        'grok:切换 Grok CLI 配置'
         'help:显示帮助'
         'version:显示版本'
         '--help:显示帮助'
@@ -17,8 +18,9 @@ if (( CURRENT == 2 )); then
 fi
 
 case $words[2] in
-    agy|a) actions=('save:保存配置' 'switch:切换配置' 'login:登录新账号') ;;
+    agy|a) actions=('save:保存配置' 'switch:切换配置') ;;
     codex|c) actions=('save:保存配置' 'switch:切换配置' 'proxy:切换中转' 'resume:跨 Provider 恢复会话') ;;
+    grok) actions=('save:保存配置' 'switch:切换配置') ;;
     claude) actions=('save:保存配置' 'switch:切换配置' 'proxy:切换中转') ;;
     *) return ;;
 esac
